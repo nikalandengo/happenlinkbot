@@ -144,7 +144,7 @@ test("requested set supplies native custom emoji for article headings and footer
   assert.equal(payload.rich_message.blocks[0].text[0].custom_emoji_id, "101");
   assert.equal(payload.rich_message.blocks[0].text[0].alternative_text, "👀");
   assert.equal(payload.rich_message.blocks[1].photo.media, "avatar");
-  const custom = payload.rich_message.blocks.filter(b => b.type === "heading" || b.type === "footer").map(b => b.text[0]);
+  const custom = payload.rich_message.blocks.filter(b => b.type === "heading" || b.type === "footer").map(b => b.text[0]).filter(i => i?.custom_emoji_id);
   assert.deepEqual(custom.map(i => i.custom_emoji_id), ["101", "102", "103", "104"]);
   assert.equal(calls.filter(c => c.method.startsWith("send")).length, 1);
 });
@@ -201,6 +201,7 @@ test("authorized webhook works", async () => {
   const handler = createHandler({
     readEnv: key => ({ BOT_TOKEN: "123:mock" })[key],
     createApi: () => api,
+    createDb: () => null,
   });
   const request = new Request("https://example.com", {
     method: "POST",
@@ -228,6 +229,7 @@ test("production webhook registered and checked", async () => {
   assert.equal(calls[1].method, "setWebhook");
   assert.equal(calls[1].payload.url, liveUrl);
   assert.equal(calls[1].payload.secret_token, secret);
+  assert.deepEqual(calls[1].payload.allowed_updates, ["message", "callback_query"]);
 });
 test("wrong bot token can't redirect another bot", async () => {
   const { api, calls } = fakeApi({ getMe: { username: "different_bot" } });

@@ -1,5 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
-import { telegramApi, handleUpdate, webhookSecret } from "../lib/telegram.mjs";
+import { telegramApi, webhookSecret } from "../lib/telegram.mjs";
+import { processUpdate } from "../lib/battle.mjs";
+import { createBattleDb } from "../lib/battle-db.mjs";
 
 function response(body, status) {
   return new Response(body, {
@@ -18,6 +20,7 @@ function validSecret(received, expected) {
 export function createHandler({
   readEnv = key => Netlify.env.get(key),
   createApi = telegramApi,
+  createDb = createBattleDb,
 } = {}) {
   return async request => {
     if (request.method !== "POST") return response("Method not allowed", 405);
@@ -36,7 +39,9 @@ export function createHandler({
     }
 
     try {
-      await handleUpdate(update, createApi(token));
+      let db = null;
+      try { db = createDb(); } catch { /* fail closed for battles; profile remains available */ }
+      await processUpdate(update, createApi(token), { db, ownerId: readEnv("OWNER_TELEGRAM_ID") || "" });
       return response("OK", 200);
     } catch {
       // A temporary API error lets Telegram retry. No user data is logged.

@@ -30,12 +30,12 @@ export async function registerWebhook(event, {
   await api("setWebhook", {
     url: url.href,
     secret_token: secret,
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     max_connections: 1,
     drop_pending_updates: false,
   });
   const info = await api("getWebhookInfo");
-  if (info.url !== url.href) throw new Error("Webhook registration not confirmed");
+  if (info.url !== url.href || (Array.isArray(info.allowed_updates) && !info.allowed_updates.includes("callback_query"))) throw new Error("Webhook registration not confirmed");
   console.info("Telegram webhook registered and verified");
   return "registered";
 }

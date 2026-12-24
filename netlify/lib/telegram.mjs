@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { profileScore, scoreBlocks, scoreText, roleLabel } from "./score.mjs";
 
 /** Telegram Bot API client. Never print the token, request URL or profile data. */
 export function webhookSecret(token) {
@@ -38,7 +39,7 @@ export function telegramApi(token, fetchImpl = fetch) {
         },
       );
       result = await response.json();
-      if (result?.ok === false && [400, 404].includes(result.error_code) &&
+      if (result?.ok === false && [400, 403, 404].includes(result.error_code) &&
           response.status === result.error_code) {
         throw new TelegramRejection(method, result.error_code);
       }
@@ -53,8 +54,10 @@ export function telegramApi(token, fetchImpl = fetch) {
 }
 
 export const PROFILE_BUTTON = "👤 Мой профиль";
+export const BATTLE_BUTTON = "⚔️ Батл";
+export const PREMIUM_BUTTON = "⭐ Статус";
 export const keyboard = {
-  keyboard: [[{ text: PROFILE_BUTTON }]],
+  keyboard: [[{ text: PROFILE_BUTTON }], [{ text: BATTLE_BUTTON }, { text: PREMIUM_BUTTON }]],
   resize_keyboard: true,
   input_field_placeholder: "Выбери действие",
 };
@@ -119,7 +122,7 @@ function formatBirthday(date) {
     String(date.month).padStart(2, "0") + (date.year ? "." + date.year : "");
 }
 
-const PRIVACY_NOTE = "Показаны только сведения, которые Telegram передал боту. Бот не сохраняет профиль.";
+const PRIVACY_NOTE = "Фото и поля профиля не сохраняются. После подтверждения батла хранятся только баллы и данные приглашения.";
 
 function profileFields(user, chat, photoCount) {
   const channel = chat?.personal_chat;
@@ -144,15 +147,15 @@ function profileFields(user, chat, photoCount) {
   return { account, details };
 }
 
-export function formatProfile(user, chat, photoCount) {
+export function formatProfile(user, chat, photoCount, role = "normal", score) {
   const { account, details } = profileFields(user, chat, photoCount);
   const lines = rows => rows.map(([key, value]) => key + ": " + value).join("\n");
-  return ["👤 Твой профиль", lines(account), lines(details), PRIVACY_NOTE].join("\n\n");
+  return ["👤 Твой профиль" + (score ? " · " + (score.total / 10).toFixed(1) + " балл." : ""), lines(account), "Статус в боте: " + roleLabel(role), lines(details), ...(score ? [scoreText(score)] : []), PRIVACY_NOTE].join("\n\n");
 }
 
 // Structured Bot API blocks, not HTML interpolation: names and bios are plain
 // text, even when they contain markup. No image is fetched or publicly hosted.
-export function richProfile(user, chat, photoCount, photo, icons = new Map()) {
+export function richProfile(user, chat, photoCount, photo, icons = new Map(), role = "normal", score) {
   const { account, details } = profileFields(user, chat, photoCount);
   const used = new Set();
   const heading = (text, size, candidates, fallback) => ({
@@ -178,6 +181,8 @@ export function richProfile(user, chat, photoCount, photo, icons = new Map()) {
   for (const [label, value] of details) {
     blocks.push({ type: "paragraph", text: [{ type: "bold", text: label + ": " }, String(value)] });
   }
+  blocks.push({ type: "paragraph", text: [{ type: "bold", text: "Статус в боте: " }, roleLabel(role)] });
+  if (score) blocks.push({ type: "divider" }, ...scoreBlocks(score));
   blocks.push({ type: "footer", text: [
     pickEmoji(icons, ["🔒", "🛡️", "✅", "✔️"], "🔒", used), " " + PRIVACY_NOTE,
   ] });
@@ -207,7 +212,7 @@ async function sendPlainProfile(api, chatId, text, photo) {
 }
 
 /** A request can show only the profile of its own sender, only in a private chat. */
-export async function handleUpdate(update, api, getEmojiPack = getNewsEmoji) {
+export async function handleUpdate(update, api, getEmojiPack = getNewsEmoji, role = "normal") {
   const message = update?.message;
   const user = message?.from;
   if (!user || user.is_bot || message.chat?.type !== "private" ||
@@ -218,7 +223,7 @@ export async function handleUpdate(update, api, getEmojiPack = getNewsEmoji) {
   const say = (text) => api("sendMessage", { chat_id: user.id, text, reply_markup: keyboard });
 
   if (command === "/start") {
-    const greeting = "Привет! Нажми «Мой профиль», чтобы увидеть данные своего аккаунта. Бот не сохраняет профиль.";
+    const greeting = "Привет! Нажми «Мой профиль» для оценки аккаунта или «Батл», чтобы сравнить баллы с согласным соперником. Бот помнит только ID, статус и временные результаты. Отключить приглашения: /battle_off. Удалить данные: /forget.";
     const icons = await getEmojiPack(api);
     const icon = pickEmoji(icons, ["👋", "🙂", "😊", "👀"], "👋");
     if (typeof icon !== "string") {
@@ -252,12 +257,13 @@ export async function handleUpdate(update, api, getEmojiPack = getNewsEmoji) {
   const photoInfo = photos.status === "fulfilled" ? photos.value : null;
   const sizes = photoInfo?.photos?.[0];
   const photo = sizes?.at(-1)?.file_id;
-  const profileText = formatProfile(user, chatInfo, photoInfo?.total_count);
+  const score = profileScore(user, chatInfo, photoInfo, role);
+  const profileText = formatProfile(user, chatInfo, photoInfo?.total_count, role, score);
   if (wantsRich) {
     const icons = pack.status === "fulfilled" ? pack.value : new Map();
     const sendRich = icons => api("sendRichMessage", {
       chat_id: user.id,
-      rich_message: richProfile(user, chatInfo, photoInfo?.total_count, photo, icons),
+      rich_message: richProfile(user, chatInfo, photoInfo?.total_count, photo, icons, role, score),
       reply_markup: keyboard,
       protect_content: true,
     });
