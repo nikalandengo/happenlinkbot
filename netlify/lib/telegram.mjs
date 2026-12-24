@@ -59,6 +59,60 @@ export const keyboard = {
   input_field_placeholder: "Выбери действие",
 };
 
+export const NEWS_EMOJI_SET = "NewsEmoji";
+const normalizedEmoji = emoji => emoji.replace(/[\uFE0E\uFE0F]/g, "");
+
+// Retrieve only the public sticker metadata; Telegram renders the original
+// native emoji by ID. No stickers are copied or rehosted by Happenlink.
+export async function loadNewsEmoji(api) {
+  try {
+    const set = await api("getStickerSet", { name: NEWS_EMOJI_SET });
+    if (set?.name?.toLowerCase() !== NEWS_EMOJI_SET.toLowerCase() ||
+        set.sticker_type !== "custom_emoji" || !Array.isArray(set.stickers)) return new Map();
+    const icons = new Map();
+    for (const item of set.stickers) {
+      if (typeof item?.emoji !== "string" || !item.emoji ||
+          typeof item?.custom_emoji_id !== "string" || !/^\d+$/.test(item.custom_emoji_id)) continue;
+      const key = normalizedEmoji(item.emoji);
+      if (!icons.has(key)) icons.set(key, {
+        type: "custom_emoji", custom_emoji_id: item.custom_emoji_id, alternative_text: item.emoji,
+      });
+    }
+    return icons;
+  } catch {
+    return new Map();
+  }
+}
+
+export function createNewsEmojiLoader() {
+  let cached, until = 0, pending;
+  return async api => {
+    if (cached && Date.now() < until) return cached;
+    // Share one request in a warm function instance. Cache only public metadata.
+    if (!pending) {
+      pending = loadNewsEmoji(api).then(icons => {
+        cached = icons;
+        until = Date.now() + (icons.size ? 3600_000 : 60_000);
+        pending = undefined;
+        return icons;
+      });
+    }
+    return pending;
+  };
+}
+const getNewsEmoji = createNewsEmojiLoader();
+
+function pickEmoji(icons, candidates, fallback, used = new Set()) {
+  for (const candidate of candidates) {
+    const icon = icons.get(normalizedEmoji(candidate));
+    if (icon && !used.has(icon.custom_emoji_id)) {
+      used.add(icon.custom_emoji_id);
+      return icon;
+    }
+  }
+  return fallback;
+}
+
 function formatBirthday(date) {
   if (!date?.day || !date?.month) return "Не доступна";
   return String(date.day).padStart(2, "0") + "." +
@@ -98,9 +152,12 @@ export function formatProfile(user, chat, photoCount) {
 
 // Structured Bot API blocks, not HTML interpolation: names and bios are plain
 // text, even when they contain markup. No image is fetched or publicly hosted.
-export function richProfile(user, chat, photoCount, photo) {
+export function richProfile(user, chat, photoCount, photo, icons = new Map()) {
   const { account, details } = profileFields(user, chat, photoCount);
-  const heading = (text, size) => ({ type: "heading", text, size });
+  const used = new Set();
+  const heading = (text, size, candidates, fallback) => ({
+    type: "heading", size, text: [pickEmoji(icons, candidates, fallback, used), " " + text],
+  });
   const table = rows => ({
     type: "table",
     is_bordered: true,
@@ -111,13 +168,19 @@ export function richProfile(user, chat, photoCount, photo) {
       { text: String(value), align: "left", valign: "top" },
     ]),
   });
-  const blocks = [heading("Твой профиль", 1)];
+  const blocks = [heading("Твой профиль", 1, ["👤", "👥", "👀", "🙂"], "👤")];
   if (photo) blocks.push({ type: "photo", photo: { type: "photo", media: photo } });
-  blocks.push(heading("Аккаунт", 2), table(account), { type: "divider" }, heading("Дополнительно", 2));
+  blocks.push(
+    heading("Аккаунт", 2, ["📋", "📊", "📝", "⚡", "⭐"], "📋"),
+    table(account), { type: "divider" },
+    heading("Дополнительно", 2, ["ℹ️", "💬", "📌", "❗️"], "ℹ️"),
+  );
   for (const [label, value] of details) {
     blocks.push({ type: "paragraph", text: [{ type: "bold", text: label + ": " }, String(value)] });
   }
-  blocks.push({ type: "footer", text: PRIVACY_NOTE });
+  blocks.push({ type: "footer", text: [
+    pickEmoji(icons, ["🔒", "🛡️", "✅", "✔️"], "🔒", used), " " + PRIVACY_NOTE,
+  ] });
   return { blocks, skip_entity_detection: true };
 }
 
@@ -144,7 +207,7 @@ async function sendPlainProfile(api, chatId, text, photo) {
 }
 
 /** A request can show only the profile of its own sender, only in a private chat. */
-export async function handleUpdate(update, api) {
+export async function handleUpdate(update, api, getEmojiPack = getNewsEmoji) {
   const message = update?.message;
   const user = message?.from;
   if (!user || user.is_bot || message.chat?.type !== "private" ||
@@ -155,7 +218,23 @@ export async function handleUpdate(update, api) {
   const say = (text) => api("sendMessage", { chat_id: user.id, text, reply_markup: keyboard });
 
   if (command === "/start") {
-    await say("Привет! Нажми «Мой профиль», чтобы увидеть данные своего аккаунта. Бот не сохраняет профиль.");
+    const greeting = "Привет! Нажми «Мой профиль», чтобы увидеть данные своего аккаунта. Бот не сохраняет профиль.";
+    const icons = await getEmojiPack(api);
+    const icon = pickEmoji(icons, ["👋", "🙂", "😊", "👀"], "👋");
+    if (typeof icon !== "string") {
+      try {
+        await api("sendMessage", {
+          chat_id: user.id, text: icon.alternative_text + " " + greeting,
+          entities: [{ type: "custom_emoji", offset: 0, length: icon.alternative_text.length,
+            custom_emoji_id: icon.custom_emoji_id }],
+          reply_markup: keyboard,
+        });
+        return;
+      } catch (error) {
+        if (!canFallback(error)) throw error;
+      }
+    }
+    await say("👋 " + greeting);
     return;
   }
   if (command !== "/profile" && command !== "/profile_plain" && command !== "/profile_text" && text !== PROFILE_BUTTON) {
@@ -163,26 +242,40 @@ export async function handleUpdate(update, api) {
     return;
   }
   // Optional fields are independent: a privacy restriction must not stop the profile.
-  const [chat, photos] = await Promise.allSettled([
+  const wantsRich = command !== "/profile_plain" && command !== "/profile_text";
+  const [chat, photos, pack] = await Promise.allSettled([
     api("getChat", { chat_id: user.id }),
     api("getUserProfilePhotos", { user_id: user.id, limit: 1 }),
+    wantsRich ? getEmojiPack(api) : Promise.resolve(new Map()),
   ]);
   const chatInfo = chat.status === "fulfilled" ? chat.value : null;
   const photoInfo = photos.status === "fulfilled" ? photos.value : null;
   const sizes = photoInfo?.photos?.[0];
   const photo = sizes?.at(-1)?.file_id;
   const profileText = formatProfile(user, chatInfo, photoInfo?.total_count);
-  if (command !== "/profile_plain" && command !== "/profile_text") {
+  if (wantsRich) {
+    const icons = pack.status === "fulfilled" ? pack.value : new Map();
+    const sendRich = icons => api("sendRichMessage", {
+      chat_id: user.id,
+      rich_message: richProfile(user, chatInfo, photoInfo?.total_count, photo, icons),
+      reply_markup: keyboard,
+      protect_content: true,
+    });
     try {
-      await api("sendRichMessage", {
-        chat_id: user.id,
-        rich_message: richProfile(user, chatInfo, photoInfo?.total_count, photo),
-        reply_markup: keyboard,
-        protect_content: true,
-      });
+      await sendRich(icons);
       return;
     } catch (error) {
       if (!canFallback(error)) throw error;
+      // Telegram may reject a custom emoji if this bot is not entitled to use
+      // it. Keep the rich layout and photo; only remove the custom emoji.
+      if (icons.size && error.code === 400) {
+        try {
+          await sendRich(new Map());
+          return;
+        } catch (plainError) {
+          if (!canFallback(plainError)) throw plainError;
+        }
+      }
     }
   }
   await sendPlainProfile(api, user.id, profileText, command === "/profile_text" ? undefined : photo);
