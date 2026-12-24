@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handleUpdate, formatProfile, telegramApi, webhookSecret, TelegramRejection } from "../netlify/lib/telegram.mjs";
+import { handleUpdate as rawHandleUpdate, formatProfile, telegramApi, webhookSecret, TelegramRejection, loadNewsEmoji, createNewsEmojiLoader } from "../netlify/lib/telegram.mjs";
 import { createHandler } from "../netlify/functions/telegram.mjs";
 import { registerWebhook } from "../netlify/functions/register-webhook.mjs";
 
+const handleUpdate = (update, api) => rawHandleUpdate(update, api, loadNewsEmoji);
 const secret = webhookSecret("123:mock");
 const user = { id: 123, first_name: "Тест", username: "example", is_bot: false };
 const message = (text, chat = { id: 123, type: "private" }) => ({ update_id: 1, message: { from: user, chat, text } });
@@ -20,9 +21,11 @@ const fakeApi = (answers = {}) => {
 test("start sends own keyboard", async () => {
   const { api, calls } = fakeApi();
   await handleUpdate(message("/start"), api);
-  assert.equal(calls[0].method, "sendMessage");
-  assert.equal(calls[0].payload.chat_id, 123);
-  assert.equal(calls[0].payload.reply_markup.keyboard[0][0].text, "👤 Мой профиль");
+  assert.equal(calls[0].method, "getStickerSet");
+  assert.deepEqual(calls[0].payload, { name: "NewsEmoji" });
+  assert.equal(calls[1].method, "sendMessage");
+  assert.equal(calls[1].payload.chat_id, 123);
+  assert.equal(calls[1].payload.reply_markup.keyboard[0][0].text, "👤 Мой профиль");
 });
 test("group/private-ID mismatch ignored", async () => {
   const { api, calls } = fakeApi();
@@ -38,9 +41,10 @@ test("profile requests only sender, returns avatar and text", async () => {
   await handleUpdate(message("👤 Мой профиль"), api);
   assert.equal(calls[0].payload.chat_id, 123);
   assert.equal(calls[1].payload.user_id, 123);
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2].method, "sendRichMessage");
-  const payload = calls[2].payload;
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].method, "getStickerSet");
+  assert.equal(calls[3].method, "sendRichMessage");
+  const payload = calls[3].payload;
   const blocks = payload.rich_message.blocks;
   assert.equal(payload.chat_id, 123);
   assert.equal(payload.protect_content, true);
@@ -52,7 +56,7 @@ test("profile requests only sender, returns avatar and text", async () => {
 test("missing optional fields don't prevent profile", async () => {
   const { api, calls } = fakeApi({ getChat: Error("no"), getUserProfilePhotos: Error("no") });
   await handleUpdate(message("/profile"), api);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   const blocks = calls.at(-1).payload.rich_message.blocks;
   assert.ok(!blocks.some(b => b.type === "photo"));
   assert.ok(blocks.some(b => b.type === "paragraph" && b.text[0].text === "Дата рождения: " && b.text[1] === "Не доступна"));
@@ -73,7 +77,7 @@ test("confirmed unsupported rich API falls back to one photo with caption", asyn
     getUserProfilePhotos: { total_count: 1, photos: [[{ file_id: "avatar" }]] },
   });
   await handleUpdate(message("/profile"), api);
-  assert.deepEqual(calls.map(c => c.method), ["getChat", "getUserProfilePhotos", "sendRichMessage", "sendPhoto"]);
+  assert.deepEqual(calls.map(c => c.method), ["getChat", "getUserProfilePhotos", "getStickerSet", "sendRichMessage", "sendPhoto"]);
   assert.equal(calls.at(-1).payload.photo, "avatar");
   assert.match(calls.at(-1).payload.caption, /Profile/);
   assert.match(calls.at(-1).payload.caption, /Telegram ID: 123/);
@@ -91,13 +95,13 @@ test("invalid photo falls back to one text response after definite rejection", a
     getUserProfilePhotos: { total_count: 1, photos: [[{ file_id: "avatar" }]] },
   });
   await handleUpdate(message("/profile"), api);
-  assert.deepEqual(calls.map(c => c.method), ["getChat", "getUserProfilePhotos", "sendRichMessage", "sendPhoto", "sendMessage"]);
+  assert.deepEqual(calls.map(c => c.method), ["getChat", "getUserProfilePhotos", "getStickerSet", "sendRichMessage", "sendPhoto", "sendMessage"]);
   assert.match(calls.at(-1).payload.text, /Telegram ID: 123/);
 });
 test("timeout does not cause a second delivery attempt in a different format", async () => {
   const { api, calls } = fakeApi({ sendRichMessage: Error("timeout") });
   await assert.rejects(handleUpdate(message("/profile"), api), /timeout/);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
 });
 test("long plain caption respects limit and offers full text command", async () => {
   const { api, calls } = fakeApi({
@@ -118,6 +122,75 @@ test("API distinguishes definite rejection without leaking Telegram error descri
   await assert.rejects(api("sendRichMessage"), error =>
     error instanceof TelegramRejection && error.code === 400 && !error.message.includes("123:mock"));
 });
+const demoPack = {
+  name: "NewsEmoji", sticker_type: "custom_emoji",
+  stickers: [
+    { emoji: "👀", custom_emoji_id: "101" },
+    { emoji: "⚡️", custom_emoji_id: "102" },
+    { emoji: "❗️", custom_emoji_id: "103" },
+    { emoji: "🔒", custom_emoji_id: "104" },
+    { emoji: "🙂", custom_emoji_id: "105" },
+    { emoji: "📋", custom_emoji_id: "invalid" },
+  ],
+};
+test("requested set supplies native custom emoji for article headings and footer", async () => {
+  const { api, calls } = fakeApi({
+    getStickerSet: demoPack,
+    getUserProfilePhotos: { total_count: 1, photos: [[{ file_id: "avatar" }]] },
+  });
+  await handleUpdate(message("/profile"), api);
+  const payload = calls.at(-1).payload;
+  assert.equal(calls.at(-1).method, "sendRichMessage");
+  assert.equal(payload.rich_message.blocks[0].text[0].custom_emoji_id, "101");
+  assert.equal(payload.rich_message.blocks[0].text[0].alternative_text, "👀");
+  assert.equal(payload.rich_message.blocks[1].photo.media, "avatar");
+  const custom = payload.rich_message.blocks.filter(b => b.type === "heading" || b.type === "footer").map(b => b.text[0]);
+  assert.deepEqual(custom.map(i => i.custom_emoji_id), ["101", "102", "103", "104"]);
+  assert.equal(calls.filter(c => c.method.startsWith("send")).length, 1);
+});
+test("welcome uses a custom emoji entity with exact UTF-16 offset and length", async () => {
+  const { api, calls } = fakeApi({ getStickerSet: demoPack });
+  await handleUpdate(message("/start"), api);
+  const payload = calls.at(-1).payload;
+  assert.ok(payload.text.startsWith("🙂 "));
+  assert.deepEqual(payload.entities, [{ type: "custom_emoji", offset: 0, length: 2, custom_emoji_id: "105" }]);
+});
+test("custom emoji rejection retries rich layout, preserving avatar", async () => {
+  const { api, calls } = fakeApi({
+    getStickerSet: demoPack,
+    getUserProfilePhotos: { total_count: 1, photos: [[{ file_id: "avatar" }]] },
+  });
+  let rejected = false;
+  await handleUpdate(message("/profile"), (method, payload) => {
+    const result = api(method, payload);
+    if (method === "sendRichMessage" && !rejected) {
+      rejected = true;
+      return result.then(() => { throw new TelegramRejection(method, 400); });
+    }
+    return result;
+  });
+  assert.deepEqual(calls.slice(-2).map(c => c.method), ["sendRichMessage", "sendRichMessage"]);
+  const blocks = calls.at(-1).payload.rich_message.blocks;
+  assert.equal(blocks[0].text[0], "👤");
+  assert.equal(blocks[1].photo.media, "avatar");
+  assert.ok(!JSON.stringify(blocks).includes("custom_emoji_id"));
+});
+test("missing or wrong emoji pack leaves the rich profile functional", async () => {
+  for (const answer of [Error("unavailable"), { ...demoPack, name: "OtherSet" }]) {
+    const { api, calls } = fakeApi({ getStickerSet: answer });
+    await handleUpdate(message("/profile"), api);
+    assert.equal(calls.at(-1).method, "sendRichMessage");
+    assert.equal(calls.at(-1).payload.rich_message.blocks[0].text[0], "👤");
+  }
+});
+test("public emoji metadata cache deduplicates concurrent and repeated calls", async () => {
+  const { api, calls } = fakeApi({ getStickerSet: demoPack });
+  const getPack = createNewsEmojiLoader();
+  const [a, b] = await Promise.all([getPack(api), getPack(api)]);
+  assert.equal(a, b);
+  assert.equal((await getPack(api)).size, 5);
+  assert.equal(calls.length, 1);
+});
 test("unauthenticated requests rejected before API access", async () => {
   const handler = createHandler({ readEnv: () => "123:mock", createApi: () => { throw new Error("must not call"); } });
   assert.equal((await handler(new Request("https://example.com", { method: "POST", body: "{}" }))).status, 401);
@@ -135,7 +208,7 @@ test("authorized webhook works", async () => {
     body: JSON.stringify(message("/start")),
   });
   assert.equal((await handler(request)).status, 200);
-  assert.equal(calls[0].method, "sendMessage");
+  assert.equal(calls.at(-1).method, "sendMessage");
 });
 test("invalid update rejected", async () => {
   const handler = createHandler({ readEnv: key => ({ BOT_TOKEN: "123:mock" })[key] });
