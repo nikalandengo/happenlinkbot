@@ -1,0 +1,30 @@
+name: Deploy to Fly.io
+# Manual launch only, so pushing code never starts billable hosting automatically.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fly-deployment
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP_NAME: ${{ vars.FLY_APP_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Validate configuration
+        run: |
+          test -n "$FLY_API_TOKEN" || { echo "Set FLY_API_TOKEN in GitHub Actions secrets"; exit 1; }
+          test -n "$FLY_APP_NAME" || { echo "Set FLY_APP_NAME in GitHub Actions variables"; exit 1; }
+          flyctl status --app "$FLY_APP_NAME"
+      - name: Deploy
+        run: flyctl deploy --remote-only --ha=false --app "$FLY_APP_NAME"
